@@ -73,8 +73,6 @@ typedef enum
 	IPC_CMD9_SET_GBA_RTC     = MAKE_CMD9(0, 0, 2),
 	IPC_CMD9_GET_GBA_RTC     = MAKE_CMD9(0, 1, 0),
 	IPC_CMD9_BACKUP_GBA_SAVE = MAKE_CMD9(0, 0, 0),
-	IPC_CMD9_PROBE_ARM       = MAKE_CMD9(0, 0, 0), // Experimental HW probe: arm the ARM9 mailbox service.
-	IPC_CMD9_PROBE_QUERY     = MAKE_CMD9(0, 1, 0), // Experimental HW probe: query ARM9 state into a buffer.
 
 	// Miscellaneous API.
 	//IPC_CMD9_TEST            = MAKE_CMD9(0, 0, 0),
