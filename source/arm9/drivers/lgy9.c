@@ -113,6 +113,18 @@ Result LGY_prepareGbaMode(bool directBoot, const u32 saveType, const char *const
 	return res;
 }
 
+// Experimental (probe 3): redirect the GBA SWI vector to handlerAddr.
+// Requires the persistent vector overlay to be active (setupBiosOverlay).
+Result LGY_setGbaSwiHook(const u32 handlerAddr)
+{
+	Lgy9 *const lgy9 = getLgy9Regs();
+	// Restore BIOS reset vector (the direct-boot stub used slot 0/7).
+	lgy9->a7_vector[0] = 0xEA000018u; // b BIOS reset path.
+	lgy9->a7_vector[7] = handlerAddr; // slot 0x1C: pointer loaded by ldr pc.
+	lgy9->a7_vector[2] = 0xE59FF00Cu; // slot 0x08 (SWI): ldr pc, [pc, #0x0C] -> slot 0x1C.
+	return RES_OK;
+}
+
 Result LGY_setGbaRtc(const GbaRtc rtc)
 {
 	// Set base time and date.
