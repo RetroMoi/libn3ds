@@ -122,6 +122,7 @@ Result LGY_setGbaSwiHook(const u32 handlerAddr)
 	lgy9->a7_vector[0] = 0xEA000018u; // b BIOS reset path.
 	lgy9->a7_vector[7] = handlerAddr; // slot 0x1C: pointer loaded by ldr pc.
 	lgy9->a7_vector[2] = 0xE59FF00Cu; // slot 0x08 (SWI): ldr pc, [pc, #0x0C] -> slot 0x1C.
+	lgy9->a7_vector[6] = 0xE51FF004u; // slot 0x18 (IRQ): ldr pc, [pc, #-0x04] -> slot 0x1C.
 	return RES_OK;
 }
 
