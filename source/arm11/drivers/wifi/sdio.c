@@ -1,170 +1,398 @@
+/*
+ *   This file is part of libn3ds (open_agb_firm Wi-Fi transport work)
+ *   Copyright (C) 2026 open_agb_firm contributors
+ *
+ *   This program is free software: you can redistribute it and/or modify
+ *   it under the terms of the GNU General Public License as published by
+ *   the Free Software Foundation, either version 3 of the License, or
+ *   (at your option) any later version.
+ *
+ *   This program is distributed in the hope that it will be useful,
+ *   but WITHOUT ANY WARRANTY; without even the implied warranty of
+ *   MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+ *   GNU General Public License for more details.
+ *
+ *   You should have received a copy of the GNU General Public License
+ *   along with this program.  If not, see <http://www.gnu.org/licenses/>.
+ */
+
+// Polled SDIO host for the AR6014 Wi-Fi chip on TMIO controller 2
+// (0x10122000). Register facts from 3dbrew (WIFI_Registers) and the verified
+// bare-metal bring-up notes (1-bit bus, 523 kHz identification clock, 16-bit
+// FIFO PIO for CMD53; 16-bit FIFO avoids the 32-bit FIFO/DMA path).
+
+#include <string.h>
 #include "arm11/drivers/wifi/sdio.h"
 #include "arm11/drivers/wifi/sdio_spec.h"
 #include "drivers/tmio.h"
 #include "arm11/drivers/timer.h"
-#include "arm11/fmt.h"
 
+#define SDIO_CLK_ID     0x20u // 523 kHz identification clock divider
+#define SDIO_FIFO_ERR   0x807Fu // status1 error mask (SD bus errors)
 
-#define INIT_CLOCK     (400000u)
-#define DEFAULT_CLOCK  (25000000u) // TODO: Maximum default clock for SDIO (25 MHz like SD?)? Also test overclocking.
-#define HS_CLOCK       (50000000u)
+static WifiSdioStats g_stats;
 
-
-#define SDIO_OCR_VOLT_MASK  (SDIO_OCR_3_2_3_3V)  // We support 3.3V only.
-#define SDIO_OP_COND_ARG    (SDIO_OCR_VOLT_MASK) // No additional bits needed.
-
-
-typedef struct
+static Tmio *wifiRegs(void)
 {
-	TmioPort port;
-	u16 rca;
-} SdioDev;
+	return getTmioRegs(0); // ARM11 controller 2 = Wi-Fi SDIO (0x10122000)
+}
 
-static SdioDev g_sdioDev = {0};
-
-
-
-u32 SDIO_init(void)
+static volatile uint16_t *stat0Reg(void)
 {
-	// Init port, enable init clock and wait 74 clocks.
-	SdioDev *const dev = &g_sdioDev;
-	TmioPort *const port = &dev->port;
-	TMIO_initPort(port, 0);
-	TMIO_startInitClock(port, INIT_CLOCK);
-	TIMER_sleepTicks(2 * TMIO_CLK2DIV(INIT_CLOCK) * 74);
+	return (volatile uint16_t*)((uintptr_t)wifiRegs() + 0x1Cu);
+}
 
-	// This CMD does nothing for SDIO cards but it's used for detecting SPI mode.
-	u32 res = TMIO_sendCommand(port, SDIO_GO_IDLE_STATE, 0);
-	if(res != 0) return SDIO_ERR_GO_IDLE_STATE;
+static volatile uint16_t *stat1Reg(void)
+{
+	return (volatile uint16_t*)((uintptr_t)wifiRegs() + 0x1Eu);
+}
 
-	// 3.1.2 Initialization by I/O Aware Host
-	// "As shown in Figure 3-2 and Figure 3-3, an SDIO aware host should send CMD5 arg=0 as part of the
-	//  initialization sequence after either Power On or a CMD 52 with write to I/O Reset. CMD5 arg=0 is
-	//  required for using a removal card due to the following reasons:
-	//  	(1) There was 3.1V-3.5V voltage range legacy card and then whether host power supply can provide
-	//  	    the voltage in this range should be checked.
-	//  	(2) There may be the card which requires CMD5 with WV= 0 to initialize the card.
-	//
-	//  CMD5 arg=0 may not be necessary for embedded system if the device does not require it."
-	//
-	// So for builtin SDIO devices we can skip this? Tested and works fine without.
-	//res = TMIO_sendCommand(port, SDIO_IO_SEND_OP_COND, 0); // Arg = 0 is probing OCR.
-	//if(res != 0) return SDIO_ERR_IO_SEND_OP_COND;
+static void clearStatus(void)
+{
+	*stat0Reg() = 0;
+	*stat1Reg() = 0;
+}
 
-	u32 tries = 200;
-	u32 ocr;
-	while(1)
+static void setClock(const uint8_t div)
+{
+	Tmio *const regs = wifiRegs();
+	regs->sd_clk_ctrl = div;               // divider first (clock gated)
+	regs->sd_clk_ctrl = (uint16_t)(0x100u | div); // enable clock
+}
+
+static void controllerInit(void)
+{
+	Tmio *const regs = wifiRegs();
+	regs->sd_fifo32_cnt &= 0xF7FFu;
+	regs->sd_fifo32_cnt &= 0xEFFFu;
+	regs->sd_fifo32_cnt |= 0x402u;
+	regs->dma_ext_mode = (uint16_t)((regs->dma_ext_mode & 0xFFDDu) | 2u);
+	regs->dma_ext_mode &= 0xFFDFu;
+	regs->sd_blocklen32 = 512u;
+	regs->sd_blockcount32 = 1u;
+	regs->soft_rst = 0; // assert reset
+	regs->soft_rst = 1; // release
+	regs->sd_status_mask |= 0x837F031Du;
+	regs->ext_cdet_mask |= 0x00DBu;
+	regs->ext_cdet_dat3_mask |= 0x00DBu;
+	regs->sd_portsel &= (uint16_t)~PORTSEL_MASK;
+	regs->sd_clk_ctrl = 0x20u;
+	regs->sd_option = 0x40E9u;
+	regs->sd_portsel &= (uint16_t)~PORTSEL_MASK;
+	regs->sd_blocklen = 512u;
+	regs->sd_stop = 0;
+	// Port 0, 523 kHz identification clock, 1-bit bus.
+	regs->sd_option |= OPTION_BUS_WIDTH1;
+	setClock(SDIO_CLK_ID);
+}
+
+static bool waitCmdIdle(void)
+{
+	for(unsigned i = 0; i < 5000; i++)
 	{
-		res = TMIO_sendCommand(port, SDIO_IO_SEND_OP_COND, SDIO_OP_COND_ARG);
-		if(res != 0) return SDIO_ERR_IO_SEND_OP_COND;
-
-		ocr = port->resp[0];
-		if(!--tries || ocr & SDIO_READY) break;
-
-		TIMER_sleepMs(5);
+		if(!(wifiRegs()->sd_status & STATUS_CMD_BUSY)) return true;
+		TIMER_sleepUs(10);
 	}
-
-	if(tries == 0) return SDIO_ERR_IO_OP_COND_TMOUT; // OCR at this point: 0x90FFFF00. Usually 2 tries.
-
-	if(!(ocr & SDIO_OCR_VOLT_MASK)) return SDIO_ERR_VOLT_SUPPORT;
-
-	// Stop clock at idle, init clock.
-	TMIO_setClock(port, INIT_CLOCK);
-
-	// TODO: Can we increase clock to default clock after this CMD? This will quit open-drain mode.
-	//       Seems to work just fine.
-	res = TMIO_sendCommand(port, SDIO_SEND_RELATIVE_ADDR, 0);
-	if(res != 0) return SDIO_ERR_SEND_RCA;
-	u32 rca = port->resp[0];
-	dev->rca = rca>>16;      // RCA is usually 0x0001. TODO: Set this at the end (initialized flag).
-	debug_printf("[SDIO] RCA 0x%" PRIX16 "\n", dev->rca);
-
-	TMIO_setClock(port, DEFAULT_CLOCK);
-
-	res = TMIO_sendCommand(port, SDIO_SELECT_CARD, rca);
-	if(res != 0) return SDIO_ERR_SELECT_CARD;
-
-	res = SDIO_writeReg8(0, 7, 1u<<7 | 2); // Disable pull-up and switch to 4 bit bus width.
-	TMIO_setBusWidth(port, 4);
-	ee_printf("Set bus width: res 0x%lx, out 0x%X\n", res, SDIO_readReg8(0, 7));
-	res = SDIO_writeReg8(0, 2, 1u<<1); // Enable function 1.
-	TIMER_sleepMs(5); // The WiFi module incorrectly reports a timeout of 0 ms. 5 ms is the lowest working.
-	ee_printf("Enable IO 1: res 0x%lx, out 0x%X\n", res, SDIO_readReg8(0, 3));
-	// TODO: Read regs, increase clock and set bus width to 4 bit.
-	ee_puts("[SDIO] Init done.");
-
-	return SDIO_ERR_NONE;
+	g_stats.cmdTimeouts++;
+	return false;
 }
 
-u32 SDIO_reset(void)
+// Non-data command (CMD0/3/5/7/52). Waits for the response end and returns
+// resp[0]; checks controller error bits.
+static bool command(const uint16_t cmd, const uint32_t arg, uint32_t *const respOut)
 {
-	// 4.4 Reset for SDIO.
-	// Linux does a read-modify-write but this reg is write-only.
-	return SDIO_writeReg8(0, 6, 1u<<3);
+	Tmio *const regs = wifiRegs();
+	if(!waitCmdIdle()) return false;
+	clearStatus();
+	regs->sd_stop = 0;
+	regs->sd_arg = arg;
+	regs->sd_cmd = cmd;
+
+	bool done = false;
+	for(unsigned i = 0; i < 25000; i++)
+	{
+		const uint32_t st = regs->sd_status;
+		if(st & STATUS_MASK_ERR) { g_stats.cmdErrors++; clearStatus(); return false; }
+		if(st & STATUS_RESP_END) { done = true; break; }
+		TIMER_sleepUs(10);
+	}
+	if(!done) { g_stats.cmdTimeouts++; return false; }
+	if(respOut != NULL) *respOut = regs->sd_resp[0];
+	clearStatus();
+	return true;
 }
 
-u32 SDIO_io_rw_direct(const bool write, const u8 func, const u32 addr, const u8 in, u8 *const out)
+static bool commandR5(const uint16_t cmd, const uint32_t arg, uint32_t *const respOut)
 {
-	if(func > 7 || addr >= 0x20000) return SDIO_ERR_INVALID_ARG;
-
-	TmioPort *const port = &g_sdioDev.port;
-
-	const u32 arg = write<<31 | func<<28 | (write && out != NULL ? 1u<<27 : 0) | addr<<9 | in;
-	const u32 res = TMIO_sendCommand(port, SDIO_IO_RW_DIRECT, arg);
-	if(res != 0) return SDIO_ERR_IO_RW_DIRECT;
-
-	const u32 resp = port->resp[0];
-	if(resp & SDIO_R5_ERROR)           return SDIO_ERR_R5_ERROR;
-	if(resp & SDIO_R5_FUNCTION_NUMBER) return SDIO_ERR_R5_INVALID_FUNC;
-	if(resp & SDIO_R5_OUT_OF_RANGE)    return SDIO_ERR_R5_OUT_OF_RANGE;
-
-	if(out != NULL) *out = resp & 0xFFu;
-
-	return SDIO_ERR_NONE;
+	uint32_t resp = 0;
+	if(!command(cmd, arg, &resp)) return false;
+	if(resp & (SDIO_R5_ERROR | SDIO_R5_FUNCTION_NUMBER | SDIO_R5_OUT_OF_RANGE))
+	{
+		g_stats.cmdErrors++;
+		return false;
+	}
+	if(respOut != NULL) *respOut = resp;
+	return true;
 }
 
-// TODO: Instead of count + size only use size (block mode if size > block size)?
-u32 SDIO_io_rw_extended(const bool write, const u8 func, const u32 addr, const bool incAddr, u8 *buf, const u16 count, const u16 size)
+static bool cmd52Read(const uint8_t func, const uint32_t addr, uint8_t *const out)
 {
-	if(func > 7 || addr >= 0x20000) return SDIO_ERR_INVALID_ARG;
-
-	TmioPort *const port = &g_sdioDev.port;
-
-	u32 arg = write<<31;
-	arg |= func<<28;
-	arg |= incAddr<<26;
-	arg |= addr<<9;
-	arg |= (count == 0 ? (size == 512 ? 0 : size) : 1u<<27 | count);
-	const u32 res = TMIO_sendCommand(port, SDIO_IO_RW_EXTENDED(!write), arg);
-	if(res != 0) return SDIO_ERR_IO_RW_EXTENDED;
-
-	const u32 resp = port->resp[0];
-	if(resp & SDIO_R5_ERROR)           return SDIO_ERR_R5_ERROR;
-	if(resp & SDIO_R5_FUNCTION_NUMBER) return SDIO_ERR_R5_INVALID_FUNC;
-	if(resp & SDIO_R5_OUT_OF_RANGE)    return SDIO_ERR_R5_OUT_OF_RANGE;
-
-	return SDIO_ERR_NONE;
+	g_stats.cmd52Count++;
+	const uint32_t arg = ((uint32_t)func << 28) | ((addr & 0x1FFFFu) << 9);
+	uint32_t resp = 0;
+	if(!commandR5(SDIO_IO_RW_DIRECT, arg, &resp)) return false;
+	if(out != NULL) *out = (uint8_t)(resp & 0xFFu);
+	return true;
 }
 
-u8 SDIO_readReg8(const u8 func, const u32 addr)
+static bool cmd52Write(const uint8_t func, const uint32_t addr, const uint8_t val)
 {
-	u8 out;
-	if(SDIO_io_rw_direct(false, func, addr, 0, &out) != SDIO_ERR_NONE)
-		out = 0xFF;
-
-	return out;
+	g_stats.cmd52Count++;
+	const uint32_t arg = (1u << 31) | ((uint32_t)func << 28) |
+	                     ((addr & 0x1FFFFu) << 9) | (val & 0xFFu);
+	uint32_t resp = 0;
+	return commandR5(SDIO_IO_RW_DIRECT, arg, &resp);
 }
 
-u32 SDIO_writeReg8(const u8 func, const u32 addr, const u8 in)
+// CMD53 data transfer through the 16-bit FIFO (DATA16 mode). blkSize == 0 is
+// byte mode (len <= 512); otherwise block mode with blkSize-byte blocks.
+static bool cmd53(const bool write, const uint8_t func, const uint32_t addr, const bool incr,
+                  void *const buf, const uint32_t len, const uint32_t blkSize)
 {
-	return SDIO_io_rw_direct(true, func, addr, in, NULL);
+	if(buf == NULL || len == 0) return false;
+	if(blkSize == 0 && len > 512u) return false;
+	g_stats.cmd53Count++;
+
+	Tmio *const regs = wifiRegs();
+	if(!waitCmdIdle()) return false;
+	clearStatus();
+
+	// DATA16 mode: disable 32-bit FIFO (FIFO32_EN bit and data control bit).
+	regs->sd_fifo32_cnt &= (uint16_t)~FIFO32_EN;
+	regs->dma_ext_mode &= (uint16_t)~0x0002u;
+
+	const uint32_t bytes = (len + 3u) & ~3u;
+	const uint32_t blocks = blkSize ? (len + blkSize - 1u) / blkSize : 0u;
+	regs->sd_stop = 0;
+	regs->sd_blockcount = (uint16_t)(blocks ? blocks : 1u);
+	regs->sd_blocklen = (uint16_t)(blkSize ? blkSize : bytes);
+	if(blocks != 0)
+	{
+		regs->sd_blockcount32 = (uint16_t)blocks;
+		regs->sd_blocklen32 = (uint16_t)blkSize;
+	}
+	const uint32_t count = blocks ? blocks : len;
+	uint32_t arg = ((uint32_t)(write ? 1u : 0u) << 31) |
+	               ((uint32_t)(func & 7u) << 28) |
+	               ((blocks ? 1u : 0u) << 27) |
+	               ((uint32_t)(incr ? 1u : 0u) << 26) |
+	               ((addr & 0x1FFFFu) << 9) | (count & 0x1FFu);
+	uint16_t cmd = (uint16_t)(53u | CMD_RESP_R5 | CMD_DATA_EN | CMD_SEC_SDIO |
+	                          (write ? CMD_DATA_W : CMD_DATA_R));
+	if(blocks > 1u) cmd |= CMD_MULTI_DATA;
+	regs->sd_arg = arg;
+	regs->sd_cmd = cmd;
+
+	uint8_t *const data = (uint8_t*)buf;
+	const uint32_t halfTotal = bytes / 2u;
+	const uint32_t halfPerBlock = (blocks ? blkSize : bytes) / 2u;
+	uint32_t halfDone = 0;
+	bool dataDone = false;
+
+	for(unsigned iter = 0; iter < 200000; iter++)
+	{
+		const uint32_t st = regs->sd_status;
+		const uint16_t s0 = (uint16_t)st;
+		const uint16_t s1 = (uint16_t)(st >> 16);
+		if(s1 & SDIO_FIFO_ERR)
+		{
+			g_stats.dataErrors++;
+			controllerInit();
+			return false;
+		}
+		if(!write && (s1 & 0x0100u) && halfDone < halfTotal) // RXRDY
+		{
+			*stat1Reg() = 0; // acknowledge RXRDY
+			uint32_t n = halfPerBlock;
+			if(n > halfTotal - halfDone) n = halfTotal - halfDone;
+			for(uint32_t i = 0; i < n; i++)
+			{
+				const uint16_t v = regs->sd_fifo;
+				data[halfDone * 2u] = (uint8_t)v;
+				data[halfDone * 2u + 1u] = (uint8_t)(v >> 8);
+				halfDone++;
+			}
+			if(halfDone >= halfTotal) dataDone = true;
+		}
+		else if(write && (s1 & 0x0200u) && halfDone < halfTotal) // TXRQ
+		{
+			*stat1Reg() = 0; // acknowledge TXRQ
+			uint32_t n = halfPerBlock;
+			if(n > halfTotal - halfDone) n = halfTotal - halfDone;
+			for(uint32_t i = 0; i < n; i++)
+			{
+				const uint16_t v = (uint16_t)(data[halfDone * 2u] |
+				                              ((uint16_t)data[halfDone * 2u + 1u] << 8));
+				regs->sd_fifo = v;
+				halfDone++;
+			}
+			if(halfDone >= halfTotal) dataDone = true;
+		}
+		if(!(s1 & 0x4000u) && dataDone && (s0 & 0x0004u)) // !CMDBUSY && DATA_END
+		{
+			clearStatus();
+			return true;
+		}
+		if((iter & 0x3Fu) == 0u) TIMER_sleepUs(1);
+	}
+	g_stats.dataTimeouts++;
+	controllerInit();
+	return false;
 }
 
-u8 SDIO_writeReadReg8(const u8 func, const u32 addr, const u8 in)
+static bool cmd53Read(const uint8_t func, const uint32_t addr, void *const buf,
+                      const uint32_t len, const uint32_t blkSize)
 {
-	u8 out;
-	if(SDIO_io_rw_direct(true, func, addr, in, &out) != SDIO_ERR_NONE)
-		out = 0xFF;
+	return cmd53(false, func, addr, true, buf, len, blkSize);
+}
 
-	return out;
+static bool cmd53Write(const uint8_t func, const uint32_t addr, const void *const buf,
+                       const uint32_t len, const uint32_t blkSize)
+{
+	return cmd53(true, func, addr, true, (void*)buf, len, blkSize);
+}
+
+static void busDelayMs(void *const ctx, const uint32_t ms)
+{
+	(void)ctx;
+	TIMER_sleepMs(ms);
+}
+
+static uint32_t g_fakeNowMs;
+
+static uint32_t busNowMs(void *const ctx)
+{
+	(void)ctx;
+	return ++g_fakeNowMs;
+}
+
+static const WifiBus g_sdioBus =
+{
+	.ctx = NULL,
+	.cmd52_read = NULL, // replaced at init below (need wrappers with ctx ignored)
+	.cmd52_write = NULL,
+	.cmd53_read = NULL,
+	.cmd53_write = NULL,
+	.delayMs = busDelayMs,
+	.nowMs = busNowMs,
+};
+
+static bool busCmd52Read(void *const ctx, const uint8_t func, const uint32_t addr, uint8_t *const out)
+{
+	(void)ctx;
+	return cmd52Read(func, addr, out);
+}
+static bool busCmd52Write(void *const ctx, const uint8_t func, const uint32_t addr, const uint8_t val)
+{
+	(void)ctx;
+	return cmd52Write(func, addr, val);
+}
+static bool busCmd53Read(void *const ctx, const uint8_t func, const uint32_t addr,
+                         void *const buf, const uint32_t len, const uint32_t blkSize)
+{
+	(void)ctx;
+	return cmd53Read(func, addr, buf, len, blkSize);
+}
+static bool busCmd53Write(void *const ctx, const uint8_t func, const uint32_t addr,
+                          const void *const buf, const uint32_t len, const uint32_t blkSize)
+{
+	(void)ctx;
+	return cmd53Write(func, addr, buf, len, blkSize);
+}
+
+static WifiBus g_bus;
+
+const WifiBus *wifiSdioBus(void)
+{
+	return &g_bus;
+}
+
+uint8_t wifiSdioReadCccr(const uint8_t addr)
+{
+	uint8_t v = 0;
+	cmd52Read(0, addr, &v);
+	return v;
+}
+
+bool wifiSdioWriteCccr(const uint8_t addr, const uint8_t val)
+{
+	return cmd52Write(0, addr, val);
+}
+
+void wifiSdioGetStats(WifiSdioStats *const out)
+{
+	if(out != NULL) *out = g_stats;
+}
+
+bool wifiSdioInit(void)
+{
+	memset(&g_stats, 0, sizeof(g_stats));
+	controllerInit();
+	TIMER_sleepMs(10); // >= 74 SD clocks before CMD5
+
+	// CMD5 (IO_SEND_OP_COND): query OCR, then wait for the ready bit.
+	uint32_t resp = 0;
+	if(!command(SDIO_IO_SEND_OP_COND, 0, &resp)) return false;
+	uint32_t ocr = resp & 0x00FFFFFFu;
+	if(ocr == 0) ocr = 0x00FF8000u;
+	bool ready = false;
+	for(unsigned i = 0; i < 100; i++)
+	{
+		if(!command(SDIO_IO_SEND_OP_COND, ocr, &resp)) return false;
+		if(resp & SDIO_READY) { ready = true; break; }
+		TIMER_sleepMs(10);
+	}
+	if(!ready) return false;
+
+	// CMD3 -> RCA, CMD7 select.
+	if(!command(SDIO_SEND_RELATIVE_ADDR, 0, &resp)) return false;
+	const uint32_t rca = resp & 0xFFFF0000u;
+	if(!command(SDIO_SELECT_CARD, rca, &resp)) return false;
+
+	// Enable I/O function 1 (CCCR 0x02 IOE bit 1), wait IOR bit 1 (0x03).
+	uint8_t v = 0;
+	if(!cmd52Read(0, 0x02, &v)) return false;
+	if(!cmd52Write(0, 0x02, (uint8_t)(v | 0x02u))) return false;
+	ready = false;
+	for(unsigned i = 0; i < 50; i++)
+	{
+		if(!cmd52Read(0, 0x03, &v)) return false;
+		if(v & 0x02u) { ready = true; break; }
+		TIMER_sleepMs(10);
+	}
+	if(!ready) return false;
+
+	// Function 1 block size = 128 (FBR 0x110/0x111), interrupt enable (CCCR 0x04).
+	if(!cmd52Write(0, 0x110, 128u & 0xFFu)) return false;
+	if(!cmd52Write(0, 0x111, (128u >> 8) & 0xFFu)) return false;
+	if(!cmd52Write(0, 0x04, 0x03u)) return false;
+
+	g_bus = g_sdioBus;
+	g_bus.ctx = NULL;
+	g_bus.cmd52_read = busCmd52Read;
+	g_bus.cmd52_write = busCmd52Write;
+	g_bus.cmd53_read = busCmd53Read;
+	g_bus.cmd53_write = busCmd53Write;
+	g_bus.delayMs = busDelayMs;
+	g_bus.nowMs = busNowMs;
+	return true;
+}
+
+void wifiSdioShutdown(void)
+{
+	Tmio *const regs = wifiRegs();
+	regs->sd_clk_ctrl = 0;      // clock off
+	regs->sdio_mode = 0;
+	regs->sd_status_mask = STATUS_MASK_ALL;
+	regs->sdio_status_mask = SDIO_STATUS_MASK_ALL;
 }

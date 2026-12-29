@@ -1,42 +1,59 @@
 #pragma once
 
-#include "types.h"
+/*
+ *   This file is part of libn3ds (open_agb_firm Wi-Fi transport work)
+ *   Copyright (C) 2026 open_agb_firm contributors
+ *
+ *   This program is free software: you can redistribute it and/or modify
+ *   it under the terms of the GNU General Public License as published by
+ *   the Free Software Foundation, either version 3 of the License, or
+ *   (at your option) any later version.
+ *
+ *   This program is distributed in the hope that it will be useful,
+ *   but WITHOUT ANY WARRANTY; without even the implied warranty of
+ *   MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+ *   GNU General Public License for more details.
+ *
+ *   You should have received a copy of the GNU General Public License
+ *   along with this program.  If not, see <http://www.gnu.org/licenses/>.
+ */
 
+// Hardware SDIO host for the AR6014 on the 3DS Wi-Fi SDIO controller (TMIO
+// controller 2, 0x10122000). Polled PIO (no IRQs/DMA), 1-bit bus at the
+// 523 kHz identification clock. Exposes a WifiBus for the AR6014 protocol
+// engine (ar6014_*.c).
+
+#include <stdbool.h>
+#include <stdint.h>
+#include "arm11/drivers/wifi/wifi_bus.h"
 
 #ifdef __cplusplus
-extern "C"
-{
+extern "C" {
 #endif
 
-// Possible error codes for most of the functions below.
-// TODO: Merge with WiFi error codes?
-enum
+// Resets controller, enumerates the AR6014 (CMD5/CMD3/CMD7), enables I/O
+// function 1 and sets its block size to 128 bytes.
+bool wifiSdioInit(void);
+void wifiSdioShutdown(void);
+const WifiBus *wifiSdioBus(void);
+
+// Raw CCCR access (function 0), for diagnostics / bus-width changes.
+uint8_t wifiSdioReadCccr(uint8_t addr);
+bool wifiSdioWriteCccr(uint8_t addr, uint8_t val);
+
+// Diagnostic counters.
+typedef struct
 {
-	SDIO_ERR_NONE             =  0u, // No error.
-	SDIO_ERR_GO_IDLE_STATE    =  1u, // GO_IDLE_STATE CMD error.
-	SDIO_ERR_IO_SEND_OP_COND  =  2u, // IO_SEND_OP_COND CMD error.
-	SDIO_ERR_IO_OP_COND_TMOUT =  3u, // Card initialization timeout.
-	SDIO_ERR_VOLT_SUPPORT     =  4u, // Voltage not supported.
-	SDIO_ERR_SEND_RCA         =  5u, // SEND_RELATIVE_ADDR CMD error.
-	SDIO_ERR_SELECT_CARD      =  6u, // SELECT_CARD CMD error.
-	SDIO_ERR_INVALID_ARG      =  7u, // Invalid function argument(s).
-	SDIO_ERR_IO_RW_DIRECT     =  8u, // IO_RW_DIRECT CMD error.
-	SDIO_ERR_IO_RW_EXTENDED   =  9u, // IO_RW_EXTENDED CMD error.
-	SDIO_ERR_R5_ERROR         = 10u, // SDIO R5 ERROR bit set in response.
-	SDIO_ERR_R5_INVALID_FUNC  = 11u, // SDIO R5 FUNCTION_NUMBER bit set in response.
-	SDIO_ERR_R5_OUT_OF_RANGE  = 12u  // SDIO R5 OUT_OF_RANGE bit set in response.
-};
+	uint32_t cmdTimeouts;
+	uint32_t cmdErrors;
+	uint32_t dataTimeouts;
+	uint32_t dataErrors;
+	uint32_t cmd52Count;
+	uint32_t cmd53Count;
+} WifiSdioStats;
 
-
-
-u32 SDIO_init(void);
-u32 SDIO_reset(void);
-u32 SDIO_io_rw_direct(const bool write, const u8 func, const u32 addr, const u8 in, u8 *const out);
-u32 SDIO_io_rw_extended(const bool write, const u8 func, const u32 addr, const bool incAddr, u8 *buf, const u16 count, const u16 size);
-u8 SDIO_readReg8(const u8 func, const u32 addr);
-u32 SDIO_writeReg8(const u8 func, const u32 addr, const u8 in);
-u8 SDIO_writeReadReg8(const u8 func, const u32 addr, const u8 in);
+void wifiSdioGetStats(WifiSdioStats *out);
 
 #ifdef __cplusplus
-} // extern "C"
+}
 #endif
