@@ -41,6 +41,14 @@ const WifiBus *wifiSdioBus(void);
 uint8_t wifiSdioReadCccr(uint8_t addr);
 bool wifiSdioWriteCccr(uint8_t addr, uint8_t val);
 
+// Tries the fastest SD clock the card still answers correctly on: dividers
+// 0x01, 0x02, 0x04, 0x08 (16.8 .. 2.1 MHz) are checked against the slow
+// 523 kHz clock by reading the CCCR revision, bus interface, card capability
+// and function-1 block size. Stays at 523 kHz when none matches. Call after
+// enumeration/join, before the high-rate RX polling loop. Command timeouts
+// and data errors automatically step the bus back down to 523 kHz.
+bool wifiSdioFastClock(void);
+
 // Diagnostic counters.
 typedef struct
 {
@@ -50,6 +58,7 @@ typedef struct
 	uint32_t dataErrors;
 	uint32_t cmd52Count;
 	uint32_t cmd53Count;
+	uint32_t clockDiv; // 0x20 = 523 kHz, 0x01 = 16.8 MHz.
 } WifiSdioStats;
 
 void wifiSdioGetStats(WifiSdioStats *out);

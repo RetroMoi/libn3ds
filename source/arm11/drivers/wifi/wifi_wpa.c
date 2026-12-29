@@ -224,6 +224,9 @@ bool wifiWpaHandleFrame(WifiWpa *const w, const uint8_t *const frame, const uint
 		// ANonce in message 3 must match message 1.
 		if(memcmp(nonce, w->anonce, 32) != 0) return true;
 
+		// Message 4 echoes the replay counter of message 3 (the AP usually
+		// increments it between M1 and M3).
+		memcpy(w->replay, kb + 5, 8);
 		w->m3Count++;
 		w->lastRxMs = nowMs;
 		uint8_t plain[160];
@@ -291,11 +294,24 @@ void wifiWpaBuildAddKey(const WifiWpa *const w, const bool group, uint8_t out[45
 		uint32_t len = w->gtkLen;
 		if(len == 0) return;
 		if(len > 32u) len = 32u;
+		uint8_t key[32];
+		memcpy(key, w->gtk, len);
+		// A TKIP group key carries the MIC key in the second half; the
+		// firmware/driver ABI expects the two 8-byte MIC halves swapped.
+		if(w->gtkCipher == WIFI_WMI_CIPHER_TKIP && len >= 32u)
+		{
+			for(unsigned i = 0; i < 8u; i++)
+			{
+				key[16u + i] = w->gtk[24u + i];
+				key[24u + i] = w->gtk[16u + i];
+			}
+			len = 32u;
+		}
 		out[0] = (uint8_t)(w->gtkKeyId & 3u);
 		out[1] = w->gtkCipher;
 		out[2] = 1; // usage: group
 		out[3] = (uint8_t)len;
-		memcpy(out + 12, w->gtk, len);
+		memcpy(out + 12, key, len);
 	}
 	out[44] = 3; // KEY_OP_INIT_VAL
 }

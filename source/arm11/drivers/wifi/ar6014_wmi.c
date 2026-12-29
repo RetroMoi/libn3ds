@@ -76,22 +76,45 @@ int ar6014HtcDispatch(Ar6014 *const c, const Ar6014WmiEventFn evFn, void *const 
 	const uint32_t type = (info >> 6) & 3u;
 	if(type == 2u)
 	{
-		// Large WMI event carried on a data endpoint.
-		if(evFn != NULL) evFn(evCtx, p + 2, len - 2);
+		// Large WMI event carried on a data endpoint (event id range WMI).
+		if(len >= 4u)
+		{
+			const uint16_t id = (uint16_t)(p[2] | ((uint16_t)p[3] << 8));
+			if(id >= 0x1001u && id < 0x1040u && evFn != NULL)
+				evFn(evCtx, p + 2, len - 2u);
+		}
 		return 1;
 	}
 	if(type != 0u) return 1;
 
-	// 802.3 LLC/SNAP: dst6, src6, len16, AA AA 03 00 00 00, ethertype2, payload.
+	// Type 0: network frame. NWM sends it either as 802.3 + LLC/SNAP
+	// (length field < 0x600: dst6, src6, len16, AA AA 03 00 00 00, type2,
+	// payload) or already as Ethernet II (type >= 0x600). Convert both to
+	// Ethernet II for the station stack.
 	const uint8_t *const f = p + 2;
-	const uint32_t flen = len - 2;
-	if(flen < 22) return 1;
-	const uint32_t payLen = flen - 22u;
-	if(payLen > ETH_RX_MAX - 14u) return 1;
-	memcpy(s_ethRx, f, 12);
-	memcpy(s_ethRx + 12, f + 20, 2); // ethertype -> Ethernet II
-	memcpy(s_ethRx + 14, f + 22, payLen);
-	if(ethFn != NULL) ethFn(ethCtx, s_ethRx, 14u + payLen);
+	const uint32_t flen = len - 2u;
+	if(flen < 14u) return 1;
+	const uint16_t lenOrType = (uint16_t)(((uint16_t)f[12] << 8) | f[13]);
+	uint32_t ethLen;
+	if(lenOrType < 0x600u)
+	{
+		if(flen < 22u || f[14] != 0xAAu || f[15] != 0xAAu || f[16] != 0x03u ||
+		   f[17] != 0u || f[18] != 0u || f[19] != 0u)
+			return 1;
+		const uint32_t payLen = flen - 22u;
+		if(payLen > ETH_RX_MAX - 14u) return 1;
+		memcpy(s_ethRx, f, 12);
+		memcpy(s_ethRx + 12, f + 20, 2); // SNAP ethertype
+		memcpy(s_ethRx + 14, f + 22, payLen);
+		ethLen = 14u + payLen;
+	}
+	else
+	{
+		if(flen > ETH_RX_MAX) return 1;
+		memcpy(s_ethRx, f, flen);
+		ethLen = flen;
+	}
+	if(ethFn != NULL) ethFn(ethCtx, s_ethRx, ethLen);
 	return 1;
 }
 

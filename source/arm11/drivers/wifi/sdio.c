@@ -58,6 +58,16 @@ static void setClock(const uint8_t div)
 	Tmio *const regs = wifiRegs();
 	regs->sd_clk_ctrl = div;               // divider first (clock gated)
 	regs->sd_clk_ctrl = (uint16_t)(0x100u | div); // enable clock
+	g_stats.clockDiv = div;
+}
+
+static void clockFallBackToSlow(void)
+{
+	if(g_stats.clockDiv != SDIO_CLK_ID)
+	{
+		setClock(SDIO_CLK_ID);
+		TIMER_sleepMs(10);
+	}
 }
 
 static void controllerInit(void)
@@ -112,11 +122,22 @@ static bool command(const uint16_t cmd, const uint32_t arg, uint32_t *const resp
 	for(unsigned i = 0; i < 25000; i++)
 	{
 		const uint32_t st = regs->sd_status;
-		if(st & STATUS_MASK_ERR) { g_stats.cmdErrors++; clearStatus(); return false; }
+		if(st & STATUS_MASK_ERR)
+		{
+			g_stats.cmdErrors++;
+			clearStatus();
+			clockFallBackToSlow();
+			return false;
+		}
 		if(st & STATUS_RESP_END) { done = true; break; }
 		TIMER_sleepUs(10);
 	}
-	if(!done) { g_stats.cmdTimeouts++; return false; }
+	if(!done)
+	{
+		g_stats.cmdTimeouts++;
+		clockFallBackToSlow();
+		return false;
+	}
 	if(respOut != NULL) *respOut = regs->sd_resp[0];
 	clearStatus();
 	return true;
@@ -276,6 +297,12 @@ static uint32_t busNowMs(void *const ctx)
 	return ++g_fakeNowMs;
 }
 
+static bool busSlowClock(void *const ctx)
+{
+	(void)ctx;
+	return g_stats.clockDiv == SDIO_CLK_ID;
+}
+
 static const WifiBus g_sdioBus =
 {
 	.ctx = NULL,
@@ -285,6 +312,7 @@ static const WifiBus g_sdioBus =
 	.cmd53_write = NULL,
 	.delayMs = busDelayMs,
 	.nowMs = busNowMs,
+	.slowClock = busSlowClock,
 };
 
 static bool busCmd52Read(void *const ctx, const uint8_t func, const uint32_t addr, uint8_t *const out)
@@ -332,6 +360,32 @@ bool wifiSdioWriteCccr(const uint8_t addr, const uint8_t val)
 void wifiSdioGetStats(WifiSdioStats *const out)
 {
 	if(out != NULL) *out = g_stats;
+}
+
+static bool readCccrSig(uint8_t out[5])
+{
+	static const uint16_t regs[5] = {0x00u, 0x07u, 0x08u, 0x110u, 0x111u};
+	for(unsigned i = 0; i < 5; i++)
+		if(!cmd52Read(0, regs[i], &out[i])) return false;
+	return true;
+}
+
+bool wifiSdioFastClock(void)
+{
+	uint8_t ref[5];
+	if(!readCccrSig(ref)) return false;
+	static const uint8_t divs[4] = {0x01u, 0x02u, 0x04u, 0x08u};
+	for(unsigned i = 0; i < 4; i++)
+	{
+		setClock(divs[i]);
+		TIMER_sleepMs(10); // Let the new clock settle as Linux tmio does.
+		uint8_t sig[5];
+		if(readCccrSig(sig) && memcmp(sig, ref, 5) == 0)
+			return true;
+	}
+	setClock(SDIO_CLK_ID);
+	TIMER_sleepMs(10);
+	return false;
 }
 
 bool wifiSdioInit(void)
@@ -385,6 +439,7 @@ bool wifiSdioInit(void)
 	g_bus.cmd53_write = busCmd53Write;
 	g_bus.delayMs = busDelayMs;
 	g_bus.nowMs = busNowMs;
+	g_bus.slowClock = busSlowClock;
 	return true;
 }
 

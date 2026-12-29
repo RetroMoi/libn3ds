@@ -82,6 +82,8 @@ typedef struct WifiStation
 	uint32_t scanTicks;
 	bool scanDone;
 	uint32_t scanStatus;
+	uint8_t scanChannels; // 13 (all) or 11 (US fallback)
+	uint32_t scanRetries;
 	bool linkUp;
 	uint32_t disconnectReason;
 	uint32_t cmdErrors;

@@ -411,7 +411,16 @@ static void ipInput(WifiNet *const n, const uint8_t *const p, const uint32_t len
 	if(total < 20 || total > len) { n->rxBad++; return; }
 	if(checksum(p, 20) != 0) { n->rxBad++; return; }
 	const uint32_t src = rd32(p + 12), dst = rd32(p + 16);
-	if(!isBroadcastIp(n, dst) && !(n->configured && dst == n->ip))
+	// Some DHCP servers ignore the broadcast flag and answer unicast to the
+	// offered address before we have an IP; accept DHCP replies by port.
+	bool dhcpReply = false;
+	if(p[9] == 17 && total >= 20u + 8u &&
+	   (n->dhcpState == DHCP_STATE_SELECTING || n->dhcpState == DHCP_STATE_REQUESTING))
+	{
+		const uint16_t sp = rd16(p + 20), dp = rd16(p + 22);
+		if(sp == 67 && dp == 68) dhcpReply = true;
+	}
+	if(!dhcpReply && !isBroadcastIp(n, dst) && !(n->configured && dst == n->ip))
 	{
 		n->rxFiltered++;
 		return;

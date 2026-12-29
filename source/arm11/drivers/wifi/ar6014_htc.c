@@ -139,14 +139,25 @@ static void htcParseTrailer(Ar6014 *const c, const uint8_t *const t, const uint3
 
 static bool htcReadFrame(Ar6014 *const c, const uint32_t look, const uint32_t total)
 {
-	uint32_t off = 0;
-	while(off < total)
+	if(c->bus->slowClock != NULL && c->bus->slowClock(c->busCtx))
 	{
-		uint32_t n = total - off;
-		if(n > AR6014_HTC_BYTE_MAX) n = AR6014_HTC_BYTE_MAX;
-		if(!ar6014ReadBlock(c, 1, AR6014_HIF_MBOX0 + off, c->htcRxBuf + off, n, 0))
-			return false;
-		off += n;
+		// 523 kHz identification clock: byte CMD52 reads avoid the slow-clock
+		// CMD53 data path during boot and association.
+		for(uint32_t i = 0; i < total; i++)
+			if(!ar6014Read8(c, 1, AR6014_HIF_MBOX0 + i, &c->htcRxBuf[i]))
+				return false;
+	}
+	else
+	{
+		uint32_t off = 0;
+		while(off < total)
+		{
+			uint32_t n = total - off;
+			if(n > AR6014_HTC_BYTE_MAX) n = AR6014_HTC_BYTE_MAX;
+			if(!ar6014ReadBlock(c, 1, AR6014_HIF_MBOX0 + off, c->htcRxBuf + off, n, 0))
+				return false;
+			off += n;
+		}
 	}
 	// The first header word must match the lookahead that announced it.
 	return getLe32(c->htcRxBuf) == look;
@@ -166,6 +177,8 @@ int ar6014HtcRecv(Ar6014 *const c, const uint32_t timeoutMs)
 			break;
 		}
 		if(c->fwAsserted) break;
+		// Non-blocking poll (timeoutMs < tick): check once, never sleep.
+		if(timeoutMs < AR6014_HTC_TICK_MS) break;
 		wifiBusDelayMs(c->bus, c->busCtx, AR6014_HTC_TICK_MS);
 	}
 	if(!have) return -1;
@@ -288,6 +301,14 @@ bool ar6014WmiStart(Ar6014 *const c)
 	c->lastError = 0;
 	c->fwAsserted = 0;
 	c->stage = AR6014_STAGE_HTC;
+
+	// Clear error interrupt bits latched by the BMI phase (write bits back,
+	// as the HTC handshakes do) so they do not look like a target assert.
+	{
+		uint8_t errInt = 0;
+		if(ar6014Read8(c, 1, AR6014_HIF_ERROR_INT_STATUS, &errInt) && errInt != 0)
+			(void)ar6014Write8(c, 1, AR6014_HIF_ERROR_INT_STATUS, errInt);
+	}
 
 	// 1) HTC_READY from the target (endpoint 0): id 1, credit count,
 	//    credit size, endpoint count.

@@ -20,11 +20,14 @@
 #include "arm11/drivers/wifi/wifi_station.h"
 #include "arm11/drivers/wifi/wifi_crypto.h"
 
-#define SCAN_TIMEOUT_MS     8000u
-#define CONNECT_TIMEOUT_MS  10000u
-#define WPA_TIMEOUT_MS      12000u
-#define DHCP_TIMEOUT_MS     12000u
-#define CHANNEL_COUNT       13u
+#define SCAN_TIMEOUT_MS      15000u
+#define CONNECT_TIMEOUT_MS   10000u
+#define WPA_TIMEOUT_MS       8000u
+#define DHCP_TIMEOUT_MS      12000u
+#define CHANNELS_ALL         13u // 2412..2472 MHz, 5 MHz steps
+#define CHANNELS_US          11u // 2412..2462 MHz fallback when refused/silent
+#define CONNECT_ATTEMPTS     3u  // pinned, pinned, unpinned
+#define WPA_ATTEMPTS         3u  // RSN IE variants 0, 1, 2
 
 static uint16_t rd16le(const uint8_t *const p)
 {
@@ -68,20 +71,23 @@ static void fillNonce(WifiStation *const s, uint8_t out[32])
 	}
 }
 
-// Returns RSN group cipher suite byte (2 TKIP, 4 CCMP, 0 unknown) and sets
-// *supported when the IE describes WPA2-PSK with CCMP pairwise.
+// Returns RSN group cipher suite byte (2 TKIP, 4 CCMP; CCMP when omitted) and
+// sets *supported when the IE describes WPA2-PSK with CCMP pairwise. An
+// omitted pairwise cipher list defaults to CCMP; an omitted AKM list never
+// enables PSK.
 static uint8_t parseRsn(const uint8_t *const v, const uint32_t len, bool *const supported)
 {
 	*supported = false;
-	if(len < 2u || rd16le(v) != 1u) return 0;
-	uint8_t group = 0;
-	bool ccmp = false, psk = false;
+	if(len < 2u || rd16le(v) != 1u) return 4u;
+	uint8_t group = 4u;
+	bool ccmp = true, psk = false;
 	uint32_t o = 2;
 	if(o + 4u <= len) { group = v[o + 3u]; o += 4u; }
 	if(o + 2u <= len)
 	{
 		uint32_t n = rd16le(v + o);
 		o += 2u;
+		ccmp = false;
 		for(uint32_t i = 0; i < n && o + 4u <= len; i++, o += 4u)
 			if(v[o] == 0x00 && v[o + 1] == 0x0F && v[o + 2] == 0xAC && v[o + 3] == 4)
 				ccmp = true;
@@ -110,30 +116,30 @@ static void stationBssInfo(WifiStation *const s, const uint8_t *const p, const u
 
 	uint8_t ssid[32];
 	uint8_t ssidLen = 0;
-	bool secSet = false;
 	uint8_t sec = (caps & 0x0010u) ? WIFI_SEC_UNSUPPORTED : WIFI_SEC_OPEN;
-	uint8_t group = 0;
+	uint8_t group = 4u;
+	bool haveSsid = false;
 	for(uint32_t ie = 12; ie + 2u <= blen; )
 	{
 		const uint8_t id = body[ie];
 		const uint8_t il = body[ie + 1u];
 		if(ie + 2u + il > blen) break;
 		const uint8_t *const v = body + ie + 2u;
-		if(id == 0 && il <= 32u)
+		if(id == 0)
 		{
-			ssidLen = il;
-			memcpy(ssid, v, il);
+			ssidLen = il > 32u ? 32u : il;
+			if(ssidLen != 0) memcpy(ssid, v, ssidLen);
+			haveSsid = true;
 		}
 		else if(id == 48)
 		{
 			bool supported = false;
 			group = parseRsn(v, il, &supported);
 			sec = supported ? WIFI_SEC_WPA2 : WIFI_SEC_UNSUPPORTED;
-			secSet = true;
 		}
 		ie += 2u + il;
 	}
-	(void)secSet;
+	if(!haveSsid) ssidLen = 0;
 
 	// Update existing BSSID or append.
 	WifiStationBss *b = NULL;
@@ -237,12 +243,22 @@ static int stationPumpFrame(WifiStation *const s, const uint32_t waitMs)
 	return r;
 }
 
+static void stationPumpMs(WifiStation *const s, const uint32_t ms)
+{
+	const uint32_t ticks = ms / 10u;
+	for(uint32_t i = 0; i < ticks; i++)
+	{
+		if(s->chip->fwAsserted) break;
+		stationPumpFrame(s, 10u);
+	}
+}
+
 static bool stationEnsureCredit(WifiStation *const s, uint32_t maxTicks)
 {
 	while(s->chip->htcCredit == 0 && maxTicks-- > 0)
 	{
 		if(s->chip->fwAsserted) return false;
-		stationPumpFrame(s, 10);
+		stationPumpFrame(s, 10u);
 	}
 	return s->chip->htcCredit != 0;
 }
@@ -250,8 +266,29 @@ static bool stationEnsureCredit(WifiStation *const s, uint32_t maxTicks)
 static bool stationWmiSend(WifiStation *const s, const uint16_t cmd, const void *const payload,
                            const uint32_t len)
 {
-	if(!stationEnsureCredit(s, 100)) return false;
+	if(!stationEnsureCredit(s, 100u)) return false;
 	return ar6014WmiSend(s->chip, cmd, payload, len);
+}
+
+static bool cmdRefusedSince(const WifiStation *const s, const uint32_t errsBefore,
+                            const uint16_t cmd)
+{
+	return s->cmdErrors != errsBefore && s->lastCmdError == cmd;
+}
+
+static bool stationSendChannelParams(WifiStation *const s, const uint8_t count,
+                                     const uint16_t onlyChannel)
+{
+	uint8_t c[4u + CHANNELS_ALL * 2u];
+	memset(c, 0, sizeof(c));
+	c[0] = 0;
+	c[1] = 0; // scanParam
+	c[2] = 2; // WMI_11G_MODE
+	c[3] = count;
+	for(unsigned i = 0; i < count; i++)
+		put16le(c + 4u + i * 2u, onlyChannel != 0 ? onlyChannel
+		                                         : (uint16_t)(2412u + 5u * i));
+	return stationWmiSend(s, AR6014_WMI_SET_CHANNEL_PARAMS, c, 4u + count * 2u);
 }
 
 static bool stationScan(WifiStation *const s, const uint32_t timeoutMs)
@@ -262,53 +299,87 @@ static bool stationScan(WifiStation *const s, const uint32_t timeoutMs)
 	s->scanDone = false;
 	s->scanStatus = 0xFFFFFFFFu;
 	s->scanEvents = 0;
+	s->scanChannels = CHANNELS_ALL;
+	s->scanRetries = 0;
 
 	c[0] = 2; // MAX_PERF_POWER (power save misses frames)
 	if(!stationWmiSend(s, AR6014_WMI_SET_POWER_MODE, c, 1)) return false;
 
 	memset(c, 0, 35);
-	c[0] = 1; c[1] = 2; // slot 1: wildcard probe
+	c[0] = 1; c[1] = 2; // slot 1: ANY_SSID_FLAG wildcard probe
 	if(!stationWmiSend(s, AR6014_WMI_SET_PROBED_SSID, c, 35)) return false;
 	if(s->ssidLen != 0)
 	{
 		memset(c, 0, 35);
-		c[0] = 0; c[1] = 1; c[2] = s->ssidLen; // slot 0: our SSID
+		c[0] = 0; c[1] = 1; c[2] = s->ssidLen; // slot 0: SPECIFIC_SSID_FLAG
 		memcpy(c + 3, s->ssid, s->ssidLen);
 		if(!stationWmiSend(s, AR6014_WMI_SET_PROBED_SSID, c, 35)) return false;
 	}
 
 	memset(c, 0, 20);
 	put16le(c + 0, 0xFFFF); put16le(c + 2, 0xFFFF); put16le(c + 4, 0xFFFF);
-	put16le(c + 6, 0); put16le(c + 8, 0);
 	c[10] = 3;    // short scans per long
 	c[11] = 0x2F; // DEFAULT_SCAN_CTRL_FLAGS (active)
-	put16le(c + 12, 0);
 	put16le(c + 14, 3); // probes per SSID
-	put32le(c + 16, 0);
 	if(!stationWmiSend(s, AR6014_WMI_SET_SCAN_PARAMS, c, 20)) return false;
 
-	c[0] = 0; c[1] = 0; c[2] = 2; c[3] = CHANNEL_COUNT; // 802.11g, 13 channels
-	for(unsigned i = 0; i < CHANNEL_COUNT; i++) put16le(c + 4 + i * 2, (uint16_t)(2412 + 5 * i));
-	if(!stationWmiSend(s, AR6014_WMI_SET_CHANNEL_PARAMS, c, 4 + CHANNEL_COUNT * 2)) return false;
+	uint8_t channels = CHANNELS_ALL;
+	uint32_t errs = s->cmdErrors;
+	if(!stationSendChannelParams(s, channels, 0)) return false;
+	stationPumpMs(s, 40u);
+	if(cmdRefusedSince(s, errs, AR6014_WMI_SET_CHANNEL_PARAMS))
+	{
+		s->scanRetries++;
+		channels = CHANNELS_US;
+		if(!stationSendChannelParams(s, channels, 0)) return false;
+		stationPumpMs(s, 40u);
+	}
+	s->scanChannels = channels;
 
 	memset(c, 0, 8);
 	c[0] = 1; // ALL_BSS_FILTER (report every beacon/probe response)
 	if(!stationWmiSend(s, AR6014_WMI_SET_BSS_FILTER, c, 8)) return false;
 
-	memset(c, 0, 44);
-	put32le(c + 0, 0); put32le(c + 4, 0); put32le(c + 8, 0); put32le(c + 12, 0);
-	c[16] = 0; // WMI_LONG_SCAN
-	c[17] = CHANNEL_COUNT;
-	for(unsigned i = 0; i < CHANNEL_COUNT; i++) put16le(c + 18 + i * 2, (uint16_t)(2412 + 5 * i));
-	if(!stationWmiSend(s, AR6014_WMI_START_SCAN, c, 44)) return false;
-
-	const uint32_t ticks = timeoutMs / 10u;
-	for(uint32_t i = 0; i < ticks && !s->scanDone; i++)
+	for(unsigned attempt = 0; attempt < 2u; attempt++)
 	{
-		if(s->chip->fwAsserted) return false;
-		stationPumpFrame(s, 10);
+		s->scanDone = false;
+		s->scanStatus = 0xFFFFFFFFu;
+		const uint32_t evBefore = s->scanEvents;
+		errs = s->cmdErrors;
+		memset(c, 0, 64);
+		// force foreground scan, legacy dwell/flags zero, WMI_LONG_SCAN=0.
+		c[16] = 0;
+		c[17] = channels;
+		for(unsigned i = 0; i < channels; i++)
+			put16le(c + 18u + i * 2u, (uint16_t)(2412u + 5u * i));
+		if(!stationWmiSend(s, AR6014_WMI_START_SCAN, c, 18u + channels * 2u))
+			return false;
+
+		const uint32_t ticks = timeoutMs / 10u;
+		for(uint32_t i = 0; i < ticks && !s->scanDone; i++)
+		{
+			if(s->chip->fwAsserted) return false;
+			stationPumpFrame(s, 10u);
+			if(cmdRefusedSince(s, errs, AR6014_WMI_START_SCAN)) break;
+		}
+		const bool refused = cmdRefusedSince(s, errs, AR6014_WMI_START_SCAN);
+		const bool gotBss = s->scanEvents > evBefore || s->bssCount > 0;
+		if(s->scanDone && s->scanStatus == 0) return true;
+		if(gotBss) return true; // scan_complete lost/error but results are usable
+		if(channels == CHANNELS_ALL && (refused || !gotBss))
+		{
+			// Regdomain refused channels 12/13 or the radio stayed silent:
+			// retry with the 11 US channels.
+			s->scanRetries++;
+			channels = CHANNELS_US;
+			s->scanChannels = channels;
+			if(!stationSendChannelParams(s, channels, 0)) return false;
+			stationPumpMs(s, 40u);
+			continue;
+		}
+		break;
 	}
-	return s->scanDone && s->scanStatus == 0;
+	return s->bssCount > 0;
 }
 
 static bool stationPickTarget(WifiStation *const s)
@@ -332,7 +403,18 @@ static bool stationPickTarget(WifiStation *const s)
 	return true;
 }
 
-static bool stationConnectWmi(WifiStation *const s, const uint32_t timeoutMs)
+static void stationDisconnectWmi(WifiStation *const s, const uint32_t waitMs)
+{
+	s->linkUp = false;
+	s->disconnectReason = 0;
+	(void)stationWmiSend(s, AR6014_WMI_DISCONNECT, NULL, 0);
+	stationPumpMs(s, waitMs);
+	s->disconnectReason = 0;
+	s->linkUp = false;
+}
+
+static bool stationConnectWmi(WifiStation *const s, const bool pinned,
+                              const uint32_t timeoutMs)
 {
 	uint8_t c[64];
 	s->stage = WIFI_STAGE_CONNECT;
@@ -345,59 +427,97 @@ static bool stationConnectWmi(WifiStation *const s, const uint32_t timeoutMs)
 	if(!stationWmiSend(s, AR6014_WMI_SET_PROBED_SSID, c, 35)) return false;
 
 	memset(c, 0, 20);
-	c[10] = 3; c[11] = 0x2F; put16le(c + 14, 3);
+	c[10] = 3; c[11] = 0x2F;
+	put16le(c + 14, 3);
 	if(!stationWmiSend(s, AR6014_WMI_SET_SCAN_PARAMS, c, 20)) return false;
 
-	c[0] = 0; c[1] = 0; c[2] = 2; c[3] = 1; // single channel (network's)
-	put16le(c + 4, s->target.channel);
-	if(!stationWmiSend(s, AR6014_WMI_SET_CHANNEL_PARAMS, c, 6)) return false;
+	const uint8_t scanCh = s->scanChannels != 0 ? s->scanChannels : CHANNELS_ALL;
+	if(pinned)
+	{
+		if(!stationSendChannelParams(s, 1, s->target.channel)) return false;
+	}
+	else
+	{
+		if(!stationSendChannelParams(s, scanCh, 0)) return false;
+	}
 
-	memset(c, 0, 8); c[0] = 1;
+	memset(c, 0, 8);
+	c[0] = 1; // ALL_BSS_FILTER
 	if(!stationWmiSend(s, AR6014_WMI_SET_BSS_FILTER, c, 8)) return false;
 
 	memset(c, 0, 52);
 	c[0] = 1; // INFRA_NETWORK
-	c[1] = 1; // OPEN_AUTH (association auth algorithm)
-	c[2] = s->useWpa ? 5u : 1u;   // auth mode: WPA2_PSK / NONE
-	c[3] = s->useWpa ? 4u : 1u;   // pairwise cipher: AES / NONE
-	c[5] = s->useWpa ? (s->target.groupRsn == WIFI_RSN_GROUP_TKIP ? 3u : 4u) : 1u; // group
+	c[1] = 1; // OPEN_AUTH (association authentication algorithm)
+	c[2] = s->useWpa ? 5u : 1u; // auth: WPA2_PSK / NONE
+	c[3] = s->useWpa ? 4u : 1u; // pairwise cipher: AES / NONE
+	c[5] = s->useWpa ? (s->target.groupRsn == WIFI_RSN_GROUP_TKIP ? 3u : 4u) : 1u;
 	c[7] = s->ssidLen;
 	memcpy(c + 8, s->ssid, s->ssidLen);
-	put16le(c + 40, s->target.channel);
-	memcpy(c + 42, s->target.bssid, 6);
-	put32le(c + 48, 0x08u); // CONNECT_PROFILE_MATCH_DONE (pinned BSSID)
+	if(pinned)
+	{
+		put16le(c + 40, s->target.channel);
+		memcpy(c + 42, s->target.bssid, 6);
+		put32le(c + 48, 0x08u); // CONNECT_PROFILE_MATCH_DONE
+	}
+	const uint32_t errs = s->cmdErrors;
 	if(!stationWmiSend(s, AR6014_WMI_CONNECT, c, 52)) return false;
 
 	const uint32_t ticks = timeoutMs / 10u;
 	for(uint32_t i = 0; i < ticks && !s->linkUp; i++)
 	{
 		if(s->chip->fwAsserted) return false;
-		stationPumpFrame(s, 10);
+		stationPumpFrame(s, 10u);
 		if(s->disconnectReason != 0) return false;
+		if(cmdRefusedSince(s, errs, AR6014_WMI_CONNECT)) return false;
 	}
 	if(!s->linkUp) return false;
 
-	// Stop beacon reports (BSSINFO flood) after association.
-	memset(c, 0, 8); // NONE_BSS_FILTER
+	// NONE_BSS_FILTER: stop the BSSINFO flood after association.
+	memset(c, 0, 8);
 	(void)stationWmiSend(s, AR6014_WMI_SET_BSS_FILTER, c, 8);
 	return true;
+}
+
+static bool stationAddKey(WifiStation *const s, const uint8_t add[45])
+{
+	for(unsigned tries = 0; tries < 20u; tries++)
+	{
+		if(stationWmiSend(s, AR6014_WMI_ADD_CIPHER_KEY, add, 45u)) return true;
+		if(s->chip->fwAsserted) return false;
+		stationPumpMs(s, 50u);
+	}
+	return false;
 }
 
 static bool stationDoWpa(WifiStation *const s)
 {
 	s->stage = WIFI_STAGE_WPA;
-	uint8_t add[45];
-	// 100 ms for message 4 to leave unencrypted before installing keys.
+	// Message 4 must leave before the keys are installed, otherwise it is
+	// transmitted encrypted with a key the AP does not have yet.
 	if(s->chip->bus->delayMs != NULL) s->chip->bus->delayMs(s->chip->busCtx, 100);
-	s->nowMs += 100;
+	s->nowMs += 100u;
+	uint8_t add[45];
 	wifiWpaBuildAddKey(&s->wpa, false, add);
-	if(!stationWmiSend(s, AR6014_WMI_ADD_CIPHER_KEY, add, sizeof(add))) return false;
+	if(!stationAddKey(s, add)) return false;
 	if(s->wpa.haveGtk)
 	{
 		wifiWpaBuildAddKey(&s->wpa, true, add);
-		if(!stationWmiSend(s, AR6014_WMI_ADD_CIPHER_KEY, add, sizeof(add))) return false;
+		if(!stationAddKey(s, add)) return false;
 	}
 	return true;
+}
+
+static bool stationWaitWpa(WifiStation *const s, const uint32_t timeoutMs)
+{
+	const uint32_t ticks = timeoutMs / 10u;
+	for(uint32_t i = 0; i < ticks && !s->wpa.complete && !s->wpa.failed; i++)
+	{
+		if(s->chip->fwAsserted) return false;
+		stationPumpFrame(s, 10u);
+		if(!s->linkUp && s->disconnectReason != 0) return false;
+		(void)wifiWpaTimedOut(&s->wpa, s->nowMs);
+	}
+	return s->wpa.complete;
 }
 
 bool wifiStationConnect(WifiStation *const s, Ar6014 *const chip, const char *const ssid,
@@ -446,38 +566,62 @@ bool wifiStationConnect(WifiStation *const s, Ar6014 *const chip, const char *co
 	{
 		wifiPbkdf2Sha1((const uint8_t*)s->password, s->passLen, s->target.ssid,
 		               s->target.ssidLen, 4096, s->pmk, sizeof(s->pmk));
-		uint8_t snonce[32];
-		fillNonce(s, snonce);
-		wifiWpaInit(&s->wpa, s->pmk, s->mac, s->target.bssid, snonce, s->target.groupRsn);
-		s->wpa.rsnVariant = 0;
-		s->wpaVariant = 0;
 	}
-	if(!stationConnectWmi(s, CONNECT_TIMEOUT_MS))
-	{
-		s->lastError = 4;
-		s->stage = WIFI_STAGE_FAILED;
-		return false;
-	}
+
+	bool connected = false;
+	bool keyFailed = false;
 	if(s->useWpa)
 	{
-		const uint32_t ticks = WPA_TIMEOUT_MS / 10u;
-		for(uint32_t i = 0; i < ticks && !s->wpa.complete && !s->wpa.failed; i++)
+		for(unsigned attempt = 0; attempt < WPA_ATTEMPTS && !connected; attempt++)
 		{
-			if(s->chip->fwAsserted) break;
-			stationPumpFrame(s, 10);
-			if(!s->linkUp && s->disconnectReason != 0) break;
-			wifiWpaTimedOut(&s->wpa, s->nowMs);
+			s->connectTries = attempt + 1u;
+			if(attempt != 0u) stationDisconnectWmi(s, 200u);
+			s->nowMs += 1u; // fresh nonce per attempt
+			uint8_t snonce[32];
+			fillNonce(s, snonce);
+			wifiWpaInit(&s->wpa, s->pmk, s->mac, s->target.bssid, snonce,
+			            s->target.groupRsn);
+			s->wpa.rsnVariant = (uint8_t)attempt;
+			s->wpaVariant = attempt;
+
+			if(!stationConnectWmi(s, attempt < 2u, CONNECT_TIMEOUT_MS))
+			{
+				if(attempt + 1u < WPA_ATTEMPTS) stationDisconnectWmi(s, 200u);
+				continue;
+			}
+			if(!stationWaitWpa(s, WPA_TIMEOUT_MS))
+			{
+				stationDisconnectWmi(s, 200u);
+				continue;
+			}
+			s->wpaVariant = s->wpa.rsnVariant;
+			if(stationDoWpa(s))
+			{
+				connected = true;
+				break;
+			}
+			keyFailed = true;
+			stationDisconnectWmi(s, 200u);
 		}
-		if(!s->wpa.complete)
+		if(!connected)
 		{
-			s->lastError = 5;
+			s->lastError = keyFailed ? 6u : 5u;
 			s->stage = WIFI_STAGE_FAILED;
 			return false;
 		}
-		s->wpaVariant = s->wpa.rsnVariant;
-		if(!stationDoWpa(s))
+	}
+	else
+	{
+		for(unsigned attempt = 0; attempt < CONNECT_ATTEMPTS && !connected; attempt++)
 		{
-			s->lastError = 6;
+			s->connectTries = attempt + 1u;
+			if(attempt != 0u) stationDisconnectWmi(s, 200u);
+			if(stationConnectWmi(s, attempt < 2u, CONNECT_TIMEOUT_MS))
+				connected = true;
+		}
+		if(!connected)
+		{
+			s->lastError = 4;
 			s->stage = WIFI_STAGE_FAILED;
 			return false;
 		}
@@ -488,7 +632,7 @@ bool wifiStationConnect(WifiStation *const s, Ar6014 *const chip, const char *co
 	const uint32_t ticks = DHCP_TIMEOUT_MS / 10u;
 	for(uint32_t i = 0; i < ticks && !wifiNetIsBound(&s->net) && !wifiNetDhcpFailed(&s->net); i++)
 	{
-		stationPumpFrame(s, 10);
+		stationPumpFrame(s, 10u);
 		wifiNetTick(&s->net, s->nowMs);
 	}
 	if(!wifiNetIsBound(&s->net))

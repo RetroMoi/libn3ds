@@ -43,6 +43,10 @@ typedef struct WifiBus
 	bool (*cmd53_write)(void *ctx, uint8_t func, uint32_t addr, const void *buf, uint32_t len, uint32_t blkSize);
 	void (*delayMs)(void *ctx, uint32_t ms);
 	uint32_t (*nowMs)(void *ctx);
+	// Optional: true while the host bus runs at the 523 kHz identification
+	// clock. HTC frame reads then use byte CMD52 accesses (the slow-clock
+	// path verified during boot/join) instead of CMD53 block reads.
+	bool (*slowClock)(void *ctx);
 } WifiBus;
 
 static inline bool wifiBusRead8(const WifiBus *const b, const uint8_t func,
