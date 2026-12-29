@@ -19,6 +19,8 @@
 #include <string.h>
 #include "arm11/drivers/wifi/ar6014.h"
 
+static uint8_t s_htcTxFrame[AR6014_HTC_FRAME_MAX]; // core1 single-threaded scratch
+
 static uint32_t htcPad(const uint32_t n)
 {
 	return (n + (AR6014_HTC_BLOCK - 1u)) & ~(AR6014_HTC_BLOCK - 1u);
@@ -76,7 +78,7 @@ bool ar6014HtcSend(Ar6014 *const c, const uint8_t ep, const uint8_t flags,
 	const uint32_t padded = htcPad(total);
 	if(padded > AR6014_HTC_FRAME_MAX) return false;
 
-	uint8_t *const frame = c->htcRxBuf; // shared scratch, see ar6014.h
+	uint8_t *const frame = s_htcTxFrame;
 	memset(frame, 0, padded);
 	frame[0] = ep;
 	frame[1] = flags;

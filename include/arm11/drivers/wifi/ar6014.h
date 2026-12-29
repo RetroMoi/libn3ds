@@ -93,6 +93,25 @@ extern "C" {
 #define AR6014_WMI_DATA_VO_SVC         0x0104u
 #define AR6014_WMI_READY_EVENT         0x1001u
 
+// WMI command ids (NWM firmware: bare u16 id + payload).
+#define AR6014_WMI_CONNECT             1u
+#define AR6014_WMI_DISCONNECT          3u
+#define AR6014_WMI_START_SCAN          7u
+#define AR6014_WMI_SET_SCAN_PARAMS     8u
+#define AR6014_WMI_SET_BSS_FILTER      9u
+#define AR6014_WMI_SET_PROBED_SSID     10u
+#define AR6014_WMI_SET_CHANNEL_PARAMS  17u
+#define AR6014_WMI_SET_POWER_MODE      18u
+#define AR6014_WMI_ADD_CIPHER_KEY      22u
+
+// WMI event ids.
+#define AR6014_WMI_CONNECT_EVENT       0x1002u
+#define AR6014_WMI_DISCONNECT_EVENT    0x1003u
+#define AR6014_WMI_BSSINFO_EVENT       0x1004u
+#define AR6014_WMI_CMDERROR_EVENT      0x1005u
+#define AR6014_WMI_REGDOMAIN_EVENT     0x1006u
+#define AR6014_WMI_SCAN_COMPLETE_EVENT 0x100Au
+
 // HTC write styles tried during handshake.
 #define AR6014_HTC_STYLE_BYTE          0u // CMD53 byte mode (ath6kl behavior)
 #define AR6014_HTC_STYLE_BLOCK         1u // CMD53 block mode, 128-byte blocks
@@ -198,6 +217,35 @@ bool ar6014HtcDisableInterrupts(Ar6014 *c);
 // wait WMI_READY (fills mac[]/fwVersion). On success htcCredit is set to the
 // credit pool reported by HTC_READY.
 bool ar6014WmiStart(Ar6014 *c);
+
+// ---------------------------------------------------------------------------
+// WMI / data-frame layer (ar6014_wmi.c)
+// ---------------------------------------------------------------------------
+// WMI events are delivered as the bare payload (u16 event id + data). 802.3
+// data frames received on a data endpoint (NWM 2-byte prefix, info type 0)
+// are converted to Ethernet II (dst[6], src[6], ethertype[2], payload) and
+// delivered to ethFn. Both callbacks receive pointers into driver scratch
+// (valid only during the callback); copy anything that must outlive it.
+typedef void (*Ar6014WmiEventFn)(void *ctx, const uint8_t *event, uint32_t len);
+typedef void (*Ar6014EthernetFn)(void *ctx, const uint8_t *frame, uint32_t len);
+
+// Sends one WMI command (consumes one HTC credit; asks the target for a
+// credit update when few remain). Fails when no credit is available.
+bool ar6014WmiSend(Ar6014 *c, uint16_t cmdId, const void *payload, uint32_t len);
+
+// Dispatches the frame left in c->htcRxBuf by ar6014HtcRecv(). Returns 1 when
+// a frame was consumed (WMI event, data frame or ignored other endpoint).
+int ar6014HtcDispatch(Ar6014 *c, Ar6014WmiEventFn evFn, void *evCtx,
+                      Ar6014EthernetFn ethFn, void *ethCtx);
+
+// Waits up to timeoutMs for one HTC frame and dispatches it. Returns 1 when a
+// frame was dispatched, 0 on timeout/error.
+int ar6014WmiPoll(Ar6014 *c, uint32_t timeoutMs, Ar6014WmiEventFn evFn, void *evCtx,
+                  Ar6014EthernetFn ethFn, void *ethCtx);
+
+// Sends one Ethernet II frame through the best-effort WMI data endpoint
+// (NWM prefix + 802.3 LLC/SNAP on the wire). Consumes one HTC credit.
+bool ar6014DataSend(Ar6014 *c, const uint8_t *ethFrame, uint32_t len);
 
 #ifdef __cplusplus
 }
