@@ -29,7 +29,6 @@ typedef struct
 	uint32_t lastCmdError;
 	uint32_t connectEvents;
 	uint32_t disconnectEvents;
-	uint16_t wantCmd;
 	bool sawConnect;
 	bool sawDisconnect;
 } ProbeCtx;
@@ -37,12 +36,6 @@ typedef struct
 static uint16_t rd16le(const uint8_t *const p)
 {
 	return (uint16_t)(p[0] | ((uint16_t)p[1] << 8));
-}
-
-static uint32_t rd32le(const uint8_t *const p)
-{
-	return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) |
-	       ((uint32_t)p[3] << 24);
 }
 
 static void put16le(uint8_t *const p, const uint16_t v)
@@ -71,12 +64,9 @@ static void probeEvent(void *const ctx, const uint8_t *const ev, const uint32_t 
 			p->cmdErrors++;
 			if(len >= 4u)
 			{
-				const uint16_t cmd = rd16le(ev + 2);
-				// Some firmware builds put the failing command id in the
-				// first field, others the error code first. Keep the first
-				// field as documented in wifi_station.c.
-				p->lastCmdError = cmd;
-				(void)rd32le(ev + 2);
+				// First data field is the failing command id (same layout as
+				// wifi_station.c's stationWmiEvent).
+				p->lastCmdError = rd16le(ev + 2);
 			}
 			break;
 		default:
@@ -312,8 +302,22 @@ void wifiLocalRunProbe(Ar6014 *const chip, const uint8_t mode, WifiLocalProbeRes
 	out->busErrorsBefore = chip->busErrors;
 	if(mode == WIFI_LOCAL_PROBE_IBSS || mode == WIFI_LOCAL_PROBE_ALL)
 		(void)runIbss(chip, out);
+	// Once the firmware has asserted every further WMI command is pointless
+	// (and would only cost time in the boot path): stop the remaining probes.
+	if(chip->fwAsserted)
+	{
+		out->fwAsserted = 1u;
+		out->busErrorsAfter = chip->busErrors;
+		return;
+	}
 	if(mode == WIFI_LOCAL_PROBE_SOFTAP || mode == WIFI_LOCAL_PROBE_ALL)
 		(void)runSoftAp(chip, out);
+	if(chip->fwAsserted)
+	{
+		out->fwAsserted = 1u;
+		out->busErrorsAfter = chip->busErrors;
+		return;
+	}
 	if(mode == WIFI_LOCAL_PROBE_P2P || mode == WIFI_LOCAL_PROBE_ALL)
 		(void)runP2p(chip, out);
 	out->fwAsserted = chip->fwAsserted ? 1u : 0u;
