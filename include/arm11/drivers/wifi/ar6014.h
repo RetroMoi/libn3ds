@@ -103,6 +103,22 @@ extern "C" {
 #define AR6014_WMI_SET_CHANNEL_PARAMS  17u
 #define AR6014_WMI_SET_POWER_MODE      18u
 #define AR6014_WMI_ADD_CIPHER_KEY      22u
+// Type4 "Special AP Mode" (GBATEK: WMIcmd 004Ah..0052h; ATHEros F00Bh..):
+#define AR6014_WMI_AP_HIDDEN_SSID      0x4Au
+#define AR6014_WMI_AP_SET_NUM_STA      0x4Bu
+#define AR6014_WMI_AP_ACL_POLICY       0x4Cu
+#define AR6014_WMI_AP_ACL_MAC_LIST     0x4Du
+#define AR6014_WMI_AP_CONFIG_COMMIT    0x4Eu
+#define AR6014_WMI_AP_SET_MLME         0x4Fu
+#define AR6014_WMI_AP_SET_PVB          0x50u
+#define AR6014_WMI_AP_CONN_INACT       0x51u
+#define AR6014_WMI_AP_PROT_SCAN_TIME   0x52u
+// WMI_CONNECT networkType values (ath6kl/GBATEK):
+#define AR6014_NETTYPE_INFRA           0x01u
+#define AR6014_NETTYPE_ADHOC           0x02u
+#define AR6014_NETTYPE_ADHOC_CREATOR   0x04u
+#define AR6014_NETTYPE_AP              0x10u
+#define AR6014_NETTYPE_P2P             0x20u
 
 // WMI event ids.
 #define AR6014_WMI_CONNECT_EVENT       0x1002u
